@@ -1,0 +1,41 @@
+#ifndef BRIDGE_CONFIG_H
+#define BRIDGE_CONFIG_H
+
+#ifndef MP_UART_BAUD
+#define MP_UART_BAUD 1000000u
+#endif
+
+#define MP_MAX_JPEG_BYTES 16384u
+#define MP_CAPTURE_PERIOD_MS 250u
+#define MP_CAMERA_TIMEOUT_MS 600u
+#define MP_PREVIEW_PERIOD_MS 334u
+#define MP_MIN_RETRY_MS 1000u
+#define MP_HEADER_TIMEOUT_MS 1200u
+#define MP_UART_INTERBYTE_MS 120u
+#define MP_FRAME_STALE_MS 2500u
+
+#ifndef MP_IMAGE_WIDTH
+#define MP_IMAGE_WIDTH 160u
+#endif
+#ifndef MP_IMAGE_HEIGHT
+#define MP_IMAGE_HEIGHT 120u
+#endif
+#ifndef MP_JPEG_QS
+#define MP_JPEG_QS 24u
+#endif
+
+#ifndef MP_OV_DVP_DIV
+#define MP_OV_DVP_DIV 12u
+#endif
+#ifndef MP_OV_EXTERNAL_XCLK
+#define MP_OV_EXTERNAL_XCLK 0
+#endif
+#ifndef MP_PCLK_FALLING_EDGE
+#define MP_PCLK_FALLING_EDGE 0
+#endif
+#ifndef MP_OV_VSYNC_BLANK_LOW
+#define MP_OV_VSYNC_BLANK_LOW 0
+#endif
+
+#endif
+
