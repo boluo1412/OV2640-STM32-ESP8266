@@ -1,6 +1,6 @@
 # MindPaw OV2640 SPI Camera Bridge
 
-本工程当前实现第一阶段链路：OV2640 无 FIFO → 正点原子精英 V2 STM32F103ZET6 → SPI → NodeMCU ESP8266 → 手机网页 JPEG 抓拍。舵机、音频、OLED、AI 和其他外设暂未接入。
+本工程当前实现第一阶段链路：OV2640 无 FIFO → 正点原子精英 V2 STM32F103ZET6 → SPI → NodeMCU ESP8266 → 手机网页 MJPEG 连续预览。舵机、音频、OLED、AI 和其他外设暂未接入。
 
 ## 工程环境
 
@@ -51,8 +51,8 @@ SPI 使用 Mode 0、MSB first、1 MHz。D8/GPIO15 保留启动下拉，ESP8266 �
 2. 两块板共地并连接 SPI。
 3. 手机连接 Wi-Fi `MindPaw-Camera`，密码 `mindpawcam`。
 4. 打开 `http://192.168.4.1/`。
-5. 点击“抓拍一帧”。网页会请求 STM32 采集 JPEG，按 200 字节分块通过 SPI 读取，再显示完整图像。
-6. `http://192.168.4.1/status` 提供链路状态、帧长度、采集耗时和错误次数。
+5. 网页打开后自动预览。ESP8266 逐帧向 STM32 请求 JPEG，经 SPI 分块读齐，再通过 `GET /stream` 的 MJPEG 长连接发给浏览器。页面可暂停或继续预览。
+6. `http://192.168.4.1/status` 提供视频连接状态、帧编号、帧长度、采集耗时和错误次数。
 
 ## 构建与烧录
 
@@ -65,4 +65,6 @@ pio run -e esp12f_bridge -t upload --upload-port COMx
 
 先用 `stm32_test_pattern` 确认网页能显示测试图，再改烧实拍固件。摄像头有板载时钟时运行 `pio run -e stm32_atk_ov2640 -t upload`，需要 PA8 输出 XCLK 时运行 `pio run -e stm32_camera -t upload`。
 
-抓拍失败时，记录网页或 `/status` 中的 `code`、`detail` 和 `aux`。两端 USB 串口均使用 115200 波特率。若测试图也失败，先查 SPI 与 READY。若测试图正常、实拍失败，根据相机报错核查 SCCB、PCLK、VSYNC、HREF 或 D0～D7。
+视频流一次支持一个浏览器。帧率随采集、SPI 和 Wi-Fi 耗时变化。升级已有实拍系统时只需重刷 ESP8266 固件。
+
+预览失败时，记录网页或 `/status` 中的 `code`、`detail` 和 `aux`。两端 USB 串口均使用 115200 波特率。若测试图也失败，先查 SPI 与 READY。若测试图正常、实拍失败，根据相机报错核查 SCCB、PCLK、VSYNC、HREF 或 D0～D7。

@@ -24,9 +24,9 @@ dt { color: #adb9ca; } dd { margin: 0; text-align: right; }
 <body>
 <main>
 <h1>MindPaw 摄像头</h1>
-<button id="capture">抓拍一帧</button>
-<p id="state" role="status">等待抓拍</p>
-<figure><img id="frame" alt="等待摄像头图像" hidden></figure>
+<button id="toggle" type="button">暂停预览</button>
+<p id="state" role="status">正在连接视频流</p>
+<figure><img id="frame" alt="摄像头实时画面" hidden></figure>
 <dl>
 <dt>帧编号</dt><dd id="id">—</dd>
 <dt>JPEG 大小</dt><dd id="size">—</dd>
@@ -38,7 +38,11 @@ dt { color: #adb9ca; } dd { margin: 0; text-align: right; }
 </main>
 <script>
 const $ = id => document.getElementById(id);
-let currentUrl = null;
+const frame = $('frame');
+const toggle = $('toggle');
+let playing = true;
+let reconnectTimer;
+let connectedAt;
 function state(text, error = false) { $('state').textContent = text; $('state').classList.toggle('error', error); }
 async function updateStatus() {
   const info = await fetch('/status', {cache:'no-store'}).then(r => r.json());
@@ -47,43 +51,68 @@ async function updateStatus() {
   $('capture-ms').textContent = info.capture_ms ? info.capture_ms + ' ms' : '—';
   $('pclk').textContent = info.pclk_hz ? (info.pclk_hz / 1e6).toFixed(2) + ' MHz' : '—';
   $('errors').textContent = info.errors;
-  return info;
+  if (playing) {
+    if (!info.streaming) {
+      if (Date.now() - connectedAt >= 2000) reconnectStream();
+    } else if (info.ok) {
+      state('正在预览');
+    } else if (info.code === 'WAITING_FOR_FIRST_FRAME') {
+      state('正在等待第一帧');
+    } else {
+      state(info.code + ' · ' + info.reason +
+        '（detail=' + info.detail + '，aux=' + info.aux + '）', true);
+    }
+  }
 }
-$('capture').onclick = async () => {
-  $('capture').disabled = true;
-  state('正在采集并传输 JPEG …');
-  try {
-    const reply = await fetch('/capture', {method:'POST', cache:'no-store'});
-    if (!reply.ok) {
-      const info = await updateStatus();
-      throw new Error(info.code + ' · ' + info.reason +
-        '（detail=' + info.detail + '，aux=' + info.aux + '）');
-    }
-    const image = await fetch('/jpg?ts=' + Date.now(), {cache:'no-store'});
-    if (!image.ok) throw new Error('JPEG 暂不可用');
-    const url = URL.createObjectURL(await image.blob());
-    const candidate = new Image();
-    candidate.src = url;
-    try {
-      await candidate.decode();
-    } catch (error) {
-      URL.revokeObjectURL(url);
-      throw error;
-    }
-    $('frame').src = url;
-    $('frame').hidden = false;
-    if (currentUrl) URL.revokeObjectURL(currentUrl);
-    currentUrl = url;
-    state('已显示最新 JPEG');
-    await updateStatus();
-  } catch (error) {
-    state(error.message, true);
-    await updateStatus().catch(() => {});
-  } finally {
-    $('capture').disabled = false;
+function connectStream() {
+  if (!playing) return;
+  connectedAt = Date.now();
+  frame.hidden = false;
+  frame.src = '/stream?t=' + Date.now();
+}
+
+function reconnectStream() {
+  if (!playing || !frame.hasAttribute('src')) return;
+  clearTimeout(reconnectTimer);
+  state('视频流已断开，正在重连', true);
+  reconnectTimer = setTimeout(connectStream, 1000);
+}
+
+frame.addEventListener('error', reconnectStream);
+
+toggle.onclick = () => {
+  playing = !playing;
+  toggle.textContent = playing ? '暂停预览' : '继续预览';
+  clearTimeout(reconnectTimer);
+  if (playing) {
+    state('正在连接视频流');
+    connectStream();
+  } else {
+    frame.removeAttribute('src');
+    frame.hidden = true;
+    state('预览已暂停');
   }
 };
-updateStatus().catch(() => state('ESP8266 尚未连接', true));
+
+window.addEventListener('pagehide', () => {
+  clearTimeout(reconnectTimer);
+  frame.removeAttribute('src');
+});
+window.addEventListener('pageshow', event => {
+  if (event.persisted) connectStream();
+});
+
+async function pollStatus() {
+  try {
+    await updateStatus();
+  } catch (error) {
+    if (playing) state('无法获取摄像头状态', true);
+  }
+  setTimeout(pollStatus, 1500);
+}
+
+connectStream();
+pollStatus();
 </script>
 </body>
 </html>

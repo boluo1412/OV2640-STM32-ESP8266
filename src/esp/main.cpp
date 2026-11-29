@@ -15,6 +15,9 @@ static const char *const AP_NAME = "MindPaw-Camera";
 static const char *const AP_PASSWORD = "mindpawcam";
 
 static ESP8266WebServer server(80);
+static WiFiClient stream_client;
+static uint32_t next_stream_capture;
+static constexpr uint32_t STREAM_RETRY_MS = 500;
 static uint8_t jpeg[MP_MAX_JPEG_BYTES];
 static uint32_t jpeg_length;
 static uint32_t frame_id;
@@ -208,6 +211,7 @@ static bool capture_frame()
         }
         memcpy(jpeg + received, response.payload, count);
         received += count;
+        yield();
     }
 
     request_packet(MP_CMD_RELEASE_FRAME, new_frame_id, 0, 0, &response);
@@ -228,7 +232,8 @@ static void send_status()
 {
     char json[512];
     snprintf(json, sizeof(json),
-             "{\"ok\":%s,\"code\":\"%s\",\"reason\":\"%s\",\"frame_id\":%lu,\"frame_bytes\":%lu,\"capture_ms\":%lu,\"pclk_hz\":%lu,\"errors\":%lu,\"detail\":%lu,\"aux\":%lu}",
+             "{\"streaming\":%s,\"ok\":%s,\"code\":\"%s\",\"reason\":\"%s\",\"frame_id\":%lu,\"frame_bytes\":%lu,\"capture_ms\":%lu,\"pclk_hz\":%lu,\"errors\":%lu,\"detail\":%lu,\"aux\":%lu}",
+             stream_client.connected() ? "true" : "false",
              jpeg_length && fault_code == "OK" ? "true" : "false", fault_code.c_str(), fault_reason.c_str(),
              (unsigned long)frame_id, (unsigned long)jpeg_length,
              (unsigned long)capture_ms, (unsigned long)pclk_hz, (unsigned long)errors,
@@ -253,8 +258,80 @@ static void send_jpeg()
     }
 }
 
+static ESP8266WebServer::ClientFuture open_stream(
+    const String &method, const String &uri, WiFiClient *client,
+    ESP8266WebServer::ContentTypeFunction)
+{
+    if (method != "GET" || uri != "/stream") {
+        return ESP8266WebServer::CLIENT_REQUEST_CAN_CONTINUE;
+    }
+    client->setTimeout(500);
+    if (stream_client.connected()) {
+        client->print(F("HTTP/1.1 503 Service Unavailable\r\n"
+                        "Content-Length: 0\r\nConnection: close\r\n\r\n"));
+        return ESP8266WebServer::CLIENT_MUST_STOP;
+    }
+
+    static const char headers[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: multipart/x-mixed-replace; boundary=mindpaw-frame\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n\r\n";
+    if (client->write(reinterpret_cast<const uint8_t *>(headers), sizeof(headers) - 1) !=
+        sizeof(headers) - 1) {
+        return ESP8266WebServer::CLIENT_MUST_STOP;
+    }
+
+    stream_client = *client;
+    next_stream_capture = millis();
+    return ESP8266WebServer::CLIENT_IS_GIVEN;
+}
+
+static void service_stream()
+{
+    if (!stream_client.connected()) {
+        stream_client = WiFiClient();
+        return;
+    }
+    // The HTTP hook takes ownership after the request line, before header parsing.
+    if (stream_client.available()) {
+        uint8_t ignored[128];
+        stream_client.read(ignored, sizeof(ignored));
+    }
+    if (static_cast<int32_t>(millis() - next_stream_capture) < 0) {
+        return;
+    }
+
+    if (!capture_frame()) {
+        next_stream_capture = millis() + STREAM_RETRY_MS;
+        return;
+    }
+    // A successful capture cannot be followed immediately by another one.
+    next_stream_capture = millis() + MP_CAPTURE_PERIOD_MS;
+    char header[128];
+    const int length = snprintf(header, sizeof(header),
+                                "--mindpaw-frame\r\nContent-Type: image/jpeg\r\n"
+                                "Content-Length: %lu\r\nX-Frame-Id: %lu\r\n\r\n",
+                                (unsigned long)jpeg_length, (unsigned long)frame_id);
+    if (!stream_client.connected()) {
+        return;
+    }
+    if (length < 0 || static_cast<size_t>(length) >= sizeof(header) ||
+        stream_client.write(reinterpret_cast<const uint8_t *>(header), length) !=
+            static_cast<size_t>(length) ||
+        stream_client.write(jpeg, jpeg_length) != jpeg_length ||
+        stream_client.write(reinterpret_cast<const uint8_t *>("\r\n"), 2) != 2) {
+        ++errors;
+        stream_client.abort();
+    }
+}
+
 static void capture_request()
 {
+    if (stream_client.connected()) {
+        server.send(409, "application/json; charset=utf-8", "{\"ok\":false,\"code\":\"STREAM_ACTIVE\"}");
+        return;
+    }
     const bool ok = capture_frame();
     if (!ok) {
         Serial.printf("[ESP] %s detail=%lu aux=%lu\n", fault_code.c_str(),
@@ -276,6 +353,7 @@ void setup()
     WiFi.mode(WIFI_AP);
     WiFi.softAP(AP_NAME, AP_PASSWORD);
 
+    server.addHook(open_stream);
     server.on("/", HTTP_GET, [] { server.send_P(200, "text/html; charset=utf-8", PREVIEW_PAGE); });
     server.on("/capture", HTTP_POST, capture_request);
     server.on("/jpg", HTTP_GET, send_jpeg);
@@ -287,5 +365,6 @@ void setup()
 void loop()
 {
     server.handleClient();
+    service_stream();
     yield();
 }
