@@ -1,5 +1,4 @@
 #include "camera.h"
-#include "spi_link.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -9,9 +8,9 @@
 #endif
 
 static UART_HandleTypeDef console;
-static uint8_t dummy_tx[MP_PACKET_SIZE];
+static UART_HandleTypeDef bridge_uart;
 static uint8_t response_wire[MP_PACKET_SIZE];
-static uint8_t exchange_rx[MP_PACKET_SIZE];
+static MpUartReader reader;
 static const uint8_t *frame_data;
 static uint32_t frame_length;
 static uint32_t frame_id;
@@ -73,6 +72,32 @@ static void console_init(void)
     console.Init.HwFlowCtl = UART_HWCONTROL_NONE;
     console.Init.OverSampling = UART_OVERSAMPLING_16;
     HAL_UART_Init(&console);
+}
+
+static HAL_StatusTypeDef bridge_uart_init(void)
+{
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_USART3_CLK_ENABLE();
+    GPIO_InitTypeDef pin = {
+        .Pin = GPIO_PIN_10,
+        .Mode = GPIO_MODE_AF_PP,
+        .Pull = GPIO_NOPULL,
+        .Speed = GPIO_SPEED_FREQ_HIGH
+    };
+    HAL_GPIO_Init(GPIOB, &pin);
+    pin.Pin = GPIO_PIN_11;
+    pin.Mode = GPIO_MODE_INPUT;
+    HAL_GPIO_Init(GPIOB, &pin);
+
+    bridge_uart.Instance = USART3;
+    bridge_uart.Init.BaudRate = MP_UART_BAUD;
+    bridge_uart.Init.WordLength = UART_WORDLENGTH_8B;
+    bridge_uart.Init.StopBits = UART_STOPBITS_1;
+    bridge_uart.Init.Parity = UART_PARITY_NONE;
+    bridge_uart.Init.Mode = UART_MODE_TX_RX;
+    bridge_uart.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+    bridge_uart.Init.OverSampling = UART_OVERSAMPLING_16;
+    return HAL_UART_Init(&bridge_uart);
 }
 
 static void log_line(const char *label, uint32_t detail, uint32_t aux)
@@ -238,34 +263,43 @@ int main(void)
     HAL_Init();
     const uint32_t clock_error = clock_init();
     console_init();
-    spi_link_init();
-    log_line("SPI_CAMERA_BRIDGE_READY", clock_error, SystemCoreClock);
+    if (bridge_uart_init() != HAL_OK) {
+        log_line("UART_BRIDGE_INIT_FAILED", clock_error, bridge_uart.ErrorCode);
+        return 1;
+    }
+    log_line("UART_CAMERA_BRIDGE_READY", clock_error, MP_UART_BAUD);
 
     MpPacket request;
     MpPacket response;
-    mp_packet_init(&response, 0, 0);
-    mp_packet_encode(response_wire, &response);
-
+    uint32_t rx_bytes = 0;
+    uint32_t replied = 0;
+    uint32_t last_trace_at = 0;
     for (;;) {
-        if (!spi_link_wait_exchange(dummy_tx, exchange_rx, 0)) {
+        uint8_t byte;
+        if (HAL_UART_Receive(&bridge_uart, &byte, 1, MP_UART_RX_GAP_MS) != HAL_OK) {
+            reader.used = 0;
+            if (__HAL_UART_GET_FLAG(&bridge_uart, UART_FLAG_ORE)) {
+                __HAL_UART_CLEAR_OREFLAG(&bridge_uart);
+            }
+            // Log only after USART3 has been idle, so the console cannot delay a reply.
+            if (rx_bytes && HAL_GetTick() - last_trace_at >= 1000u) {
+                log_line("UART_LINK_RX_BYTES_TX_REPLIES", rx_bytes, replied);
+                rx_bytes = 0;
+                replied = 0;
+                last_trace_at = HAL_GetTick();
+            }
             continue;
         }
-        if (!mp_packet_decode(&request, exchange_rx)) {
-            log_line("SPI_BAD_PACKET", 0, 0);
-            response_init(&response, &(MpPacket){.type = MP_CMD_STATUS, .seq = 0}, MP_ERR_BAD_PACKET);
-        } else {
-            handle_request(&request, &response);
+        ++rx_bytes;
+        if (mp_uart_feed(&reader, byte, &request) != MP_UART_VALID) {
+            continue;
         }
-
+        handle_request(&request, &response);
         mp_packet_encode(response_wire, &response);
-        if (!spi_link_wait_exchange(response_wire, exchange_rx, MP_SPI_TIMEOUT_MS)) {
-            log_line("SPI_RESPONSE_TIMEOUT", response.seq, 0);
+        if (HAL_UART_Transmit(&bridge_uart, response_wire, sizeof(response_wire), 100) != HAL_OK) {
+            log_line("UART_RESPONSE_TX_FAILED", response.seq, bridge_uart.ErrorCode);
+        } else {
+            ++replied;
         }
     }
 }
-
-
-
-
-
-
