@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <SPI.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
 
@@ -6,9 +7,10 @@
 #include "bridge_protocol.h"
 #include "preview_page.h"
 
-static constexpr uint32_t UART_REPLY_MS = 250;
-static constexpr uint32_t UART_CAPTURE_REPLY_MS = 1500;
-static bool uart_ready;
+static constexpr uint8_t PIN_CS = D8;
+static constexpr uint8_t PIN_READY = D0;
+static constexpr uint32_t SPI_HZ = 1000000u;
+static constexpr uint32_t SPI_WAIT_MS = 1200u;
 static const char *const AP_NAME = "MindPaw-Camera";
 static const char *const AP_PASSWORD = "mindpawcam";
 
@@ -21,14 +23,16 @@ static uint32_t jpeg_length;
 static uint32_t frame_id;
 static uint32_t sequence;
 static uint32_t capture_ms;
-static uint32_t uart_hello_rtt_us;
-static uint32_t uart_capture_rtt_us;
-static uint32_t uart_frame_info_us;
-static uint32_t uart_frame_read_us;
-static uint32_t uart_release_us;
+static uint32_t spi_hello_rtt_us;
+static uint32_t spi_capture_rtt_us;
+static uint32_t spi_frame_info_us;
+static uint32_t spi_frame_read_us;
+static uint32_t spi_release_us;
 static uint32_t jpeg_check_us;
 static uint32_t frame_acquire_us;
 static uint32_t stream_write_us;
+static uint32_t last_stream_frame_at;
+static uint32_t stream_frame_interval_us;
 static uint32_t pclk_hz;
 static uint32_t errors;
 static uint32_t fault_detail;
@@ -45,79 +49,78 @@ static uint32_t next_sequence()
     return sequence;
 }
 
+static bool wait_ready()
+{
+    const uint32_t start = millis();
+    while (digitalRead(PIN_READY) == LOW) {
+        if (millis() - start >= SPI_WAIT_MS) {
+            return false;
+        }
+        yield();
+    }
+    return true;
+}
+
+static bool spi_transaction(uint8_t tx[MP_PACKET_SIZE], uint8_t rx[MP_PACKET_SIZE])
+{
+    if (!wait_ready()) {
+        return false;
+    }
+    SPI.beginTransaction(SPISettings(SPI_HZ, MSBFIRST, SPI_MODE0));
+    digitalWrite(PIN_CS, LOW);
+    const uint32_t start = micros();
+    while (digitalRead(PIN_READY) == HIGH && micros() - start < 2000u) {}
+    const bool acknowledged = digitalRead(PIN_READY) == LOW;
+    if (acknowledged) {
+        SPI.transferBytes(tx, rx, MP_PACKET_SIZE);
+    }
+    digitalWrite(PIN_CS, HIGH);
+    SPI.endTransaction();
+    return acknowledged;
+}
+
 static bool request_packet(uint8_t type, uint32_t request_frame, uint16_t offset,
                            uint16_t count, MpPacket *response)
 {
-    if (!uart_ready) {
-        fault_code = "UART_INIT_FAILED";
-        fault_reason = "ESP8266 图传串口未初始化";
-        ++errors;
-        return false;
-    }
-
     MpPacket request;
     mp_packet_init(&request, type, next_sequence());
     request.frame_id = request_frame;
     request.offset = offset;
     request.count = count;
     uint8_t tx[MP_PACKET_SIZE];
+    uint8_t rx[MP_PACKET_SIZE];
     mp_packet_encode(tx, &request);
+    memset(rx, 0, sizeof(rx));
 
-    // Discard bytes left by an earlier timed-out request.
-    for (int pending = Serial.available(); pending > 0; --pending) {
-        Serial.read();
-    }
-    if (Serial.write(tx, sizeof(tx)) != sizeof(tx)) {
-        fault_code = "UART_TX_FAILED";
-        fault_reason = "ESP8266 没有完整写出 UART 请求";
+    if (!spi_transaction(tx, rx)) {
+        fault_code = "SPI_TIMEOUT";
+        fault_reason = "READY 或 SPI 事务超时";
         ++errors;
         return false;
     }
 
-    const uint32_t start = millis();
-    const uint32_t timeout = type == MP_CMD_CAPTURE_JPEG ? UART_CAPTURE_REPLY_MS : UART_REPLY_MS;
-    uint32_t last_byte_at = start;
-    MpUartReader reader = {};
-    bool bad_packet = false;
-    bool wrong_sequence = false;
-    while (millis() - start < timeout) {
-        if (millis() - last_byte_at >= MP_UART_RX_GAP_MS) {
-            reader.used = 0;
-        }
-        const int available = Serial.available();
-        for (int i = 0; i < available; ++i) {
-            const int byte = Serial.read();
-            if (byte < 0) {
-                break;
-            }
-            last_byte_at = millis();
-            const MpUartReadResult result = mp_uart_feed(&reader, (uint8_t)byte, response);
-            if (result == MP_UART_VALID) {
-                if (response->seq == request.seq && response->type == (uint8_t)(type | 0x80u)) {
-                    return true;
-                }
-                wrong_sequence = true;
-            } else if (result == MP_UART_BAD_PACKET) {
-                bad_packet = true;
-            }
-        }
-        yield();
+    /* The first transaction is the request. STM32 processes it and raises READY again. */
+    memset(tx, 0, sizeof(tx));
+    memset(rx, 0, sizeof(rx));
+    if (!spi_transaction(tx, rx)) {
+        fault_code = "SPI_RESPONSE_TIMEOUT";
+        fault_reason = "等待 STM32 准备响应超时";
+        ++errors;
+        return false;
     }
-
-    if (wrong_sequence) {
-        fault_code = "UART_SEQUENCE_ERROR";
-        fault_reason = "UART 响应序号或命令类型不匹配";
-    } else if (bad_packet) {
-        fault_code = "UART_BAD_RESPONSE";
-        fault_reason = "UART 响应包格式或 CRC 校验失败";
-    } else {
-        fault_code = "UART_RESPONSE_TIMEOUT";
-        fault_reason = "未收到完整 UART 应答，检查交叉接线、共地和波特率";
+    if (!mp_packet_decode(response, rx)) {
+        fault_code = "SPI_BAD_RESPONSE";
+        fault_reason = "响应包 CRC、魔数或版本错误";
+        ++errors;
+        return false;
     }
-    fault_detail = reader.used;
-    fault_aux = type;
-    ++errors;
-    return false;
+    if (response->seq != sequence || response->type != (uint8_t)(type | 0x80u)) {
+        fault_code = "SPI_SEQUENCE_ERROR";
+        fault_reason = "响应序号或命令类型不匹配";
+        ++errors;
+        return false;
+    }
+    return true;
 }
 
 static void camera_fault(const MpPacket &response)
@@ -170,7 +173,7 @@ static void camera_fault(const MpPacket &response)
     ++errors;
 }
 
-static bool capture_frame()
+static bool capture_frame(uint32_t *retry_ms = nullptr)
 {
     fault_detail = fault_aux = 0;
     const uint32_t acquire_started = micros();
@@ -180,6 +183,11 @@ static bool capture_frame()
     }
     const uint32_t capture_started = micros();
     if (!request_packet(MP_CMD_CAPTURE_JPEG, 0, 0, 0, &response)) {
+        return false;
+    }
+    if (retry_ms && response.status == MP_ERR_CAPTURE_RATE && response.count >= 4) {
+        // The two boards may start their timers a few milliseconds apart.
+        *retry_ms = min(mp_get_u32(response.payload), (uint32_t)STREAM_RETRY_MS) + 2u;
         return false;
     }
     if (response.status != MP_OK) {
@@ -245,11 +253,11 @@ static bool capture_frame()
     frame_id = new_frame_id;
     capture_ms = sampled_capture_ms;
     pclk_hz = sampled_pclk_hz;
-    uart_hello_rtt_us = capture_started - acquire_started;
-    uart_capture_rtt_us = capture_done - capture_started;
-    uart_frame_info_us = read_started - info_started;
-    uart_frame_read_us = release_started - read_started;
-    uart_release_us = check_started - release_started;
+    spi_hello_rtt_us = capture_started - acquire_started;
+    spi_capture_rtt_us = capture_done - capture_started;
+    spi_frame_info_us = read_started - info_started;
+    spi_frame_read_us = release_started - read_started;
+    spi_release_us = check_started - release_started;
     jpeg_check_us = frame_checked - check_started;
     frame_acquire_us = frame_checked - acquire_started;
     stream_write_us = 0;
@@ -261,20 +269,24 @@ static bool capture_frame()
 static void send_status()
 {
     char json[640];
+    const bool streaming = stream_client.connected();
+    const uint32_t interval = streaming && micros() - last_stream_frame_at <= 1000000u
+                                  ? stream_frame_interval_us : 0;
     snprintf(json, sizeof(json),
              "{\"streaming\":%s,\"ok\":%s,\"code\":\"%s\",\"reason\":\"%s\",\"frame_id\":%lu,\"frame_bytes\":%lu,\"capture_ms\":%lu,\"pclk_hz\":%lu,\"errors\":%lu,\"detail\":%lu,\"aux\":%lu,"
-             "\"uart_hello_rtt_us\":%lu,\"uart_capture_rtt_us\":%lu,\"uart_frame_info_us\":%lu,"
-             "\"uart_frame_read_us\":%lu,\"uart_release_us\":%lu,\"jpeg_check_us\":%lu,"
-             "\"frame_acquire_us\":%lu,\"stream_write_us\":%lu}",
-             stream_client.connected() ? "true" : "false",
+             "\"spi_hello_rtt_us\":%lu,\"spi_capture_rtt_us\":%lu,\"spi_frame_info_us\":%lu,"
+             "\"spi_frame_read_us\":%lu,\"spi_release_us\":%lu,\"jpeg_check_us\":%lu,"
+             "\"frame_acquire_us\":%lu,\"stream_write_us\":%lu,\"stream_frame_interval_us\":%lu}",
+             streaming ? "true" : "false",
              jpeg_length && fault_code == "OK" ? "true" : "false", fault_code.c_str(), fault_reason.c_str(),
              (unsigned long)frame_id, (unsigned long)jpeg_length,
              (unsigned long)capture_ms, (unsigned long)pclk_hz, (unsigned long)errors,
              (unsigned long)fault_detail, (unsigned long)fault_aux,
-             (unsigned long)uart_hello_rtt_us, (unsigned long)uart_capture_rtt_us,
-             (unsigned long)uart_frame_info_us, (unsigned long)uart_frame_read_us,
-             (unsigned long)uart_release_us, (unsigned long)jpeg_check_us,
-             (unsigned long)frame_acquire_us, (unsigned long)stream_write_us);
+             (unsigned long)spi_hello_rtt_us, (unsigned long)spi_capture_rtt_us,
+             (unsigned long)spi_frame_info_us, (unsigned long)spi_frame_read_us,
+             (unsigned long)spi_release_us, (unsigned long)jpeg_check_us,
+             (unsigned long)frame_acquire_us, (unsigned long)stream_write_us,
+             (unsigned long)interval);
     server.sendHeader("Cache-Control", "no-store");
     server.send(200, "application/json; charset=utf-8", json);
 }
@@ -320,6 +332,8 @@ static ESP8266WebServer::ClientFuture open_stream(
     }
 
     stream_client = *client;
+    last_stream_frame_at = 0;
+    stream_frame_interval_us = 0;
     next_stream_capture = millis();
     return ESP8266WebServer::CLIENT_IS_GIVEN;
 }
@@ -339,12 +353,14 @@ static void service_stream()
         return;
     }
 
-    if (!capture_frame()) {
-        next_stream_capture = millis() + STREAM_RETRY_MS;
+    const uint32_t started = millis();
+    uint32_t retry_ms = STREAM_RETRY_MS;
+    if (!capture_frame(&retry_ms)) {
+        next_stream_capture = millis() + retry_ms;
         return;
     }
-    // A successful capture cannot be followed immediately by another one.
-    next_stream_capture = millis() + MP_CAPTURE_PERIOD_MS;
+    // Acquisition and transfer count toward the minimum start-to-start interval.
+    next_stream_capture = started + MP_CAPTURE_PERIOD_MS;
     char header[128];
     const int length = snprintf(header, sizeof(header),
                                 "--mindpaw-frame\r\nContent-Type: image/jpeg\r\n"
@@ -363,7 +379,10 @@ static void service_stream()
         stream_client.abort();
         return;
     }
-    stream_write_us = micros() - write_started;
+    const uint32_t write_done = micros();
+    stream_write_us = write_done - write_started;
+    stream_frame_interval_us = last_stream_frame_at ? write_done - last_stream_frame_at : 0;
+    last_stream_frame_at = write_done;
 }
 
 static void capture_request()
@@ -374,7 +393,7 @@ static void capture_request()
     }
     const bool ok = capture_frame();
     if (!ok) {
-        Serial1.printf("[ESP] %s detail=%lu aux=%lu\n", fault_code.c_str(),
+        Serial.printf("[ESP] %s detail=%lu aux=%lu\n", fault_code.c_str(),
                       (unsigned long)fault_detail, (unsigned long)fault_aux);
     }
     server.send(ok ? 200 : 503, "application/json; charset=utf-8",
@@ -383,15 +402,12 @@ static void capture_request()
 
 void setup()
 {
-    Serial1.begin(115200);
-    Serial.setRxBufferSize(1024);
-    Serial.begin(MP_UART_BAUD, SERIAL_8N1);
-    Serial.setDebugOutput(false);
-    uart_ready = Serial.swap(); // UART0 RX/TX move to GPIO13/GPIO15 after boot.
-    if (!uart_ready) {
-        fault_code = "UART_INIT_FAILED";
-        fault_reason = "ESP8266 图传串口未初始化";
-    }
+    Serial.begin(115200);
+    pinMode(PIN_CS, OUTPUT);
+    digitalWrite(PIN_CS, HIGH);
+    pinMode(PIN_READY, INPUT);
+    SPI.begin();
+    SPI.setHwCs(false);
 
     WiFi.mode(WIFI_AP);
     WiFi.softAP(AP_NAME, AP_PASSWORD);
@@ -402,7 +418,7 @@ void setup()
     server.on("/jpg", HTTP_GET, send_jpeg);
     server.on("/status", HTTP_GET, send_status);
     server.begin();
-    Serial1.println("[ESP] UART camera bridge ready at 192.168.4.1");
+    Serial.println("[ESP] SPI camera bridge ready at 192.168.4.1");
 }
 
 void loop()

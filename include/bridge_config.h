@@ -2,18 +2,15 @@
 #define BRIDGE_CONFIG_H
 
 #define MP_MAX_JPEG_BYTES 16384u
-#define MP_CAPTURE_PERIOD_MS 250u
+#define MP_CAPTURE_PERIOD_MS 150u
 #define MP_CAMERA_TIMEOUT_MS 600u
-#ifndef MP_UART_BAUD
-#define MP_UART_BAUD 1000000u
-#endif
-#define MP_UART_RX_GAP_MS 20u
+#define MP_SPI_TIMEOUT_MS 1200u
 
 #ifndef MP_IMAGE_WIDTH
-#define MP_IMAGE_WIDTH 160u
+#define MP_IMAGE_WIDTH 320u
 #endif
 #ifndef MP_IMAGE_HEIGHT
-#define MP_IMAGE_HEIGHT 120u
+#define MP_IMAGE_HEIGHT 240u
 #endif
 #ifndef MP_JPEG_QS
 #define MP_JPEG_QS 24u

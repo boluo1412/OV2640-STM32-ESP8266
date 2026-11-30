@@ -4,7 +4,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <string.h>
 #include "bridge_config.h"
 
 #define MP_PACKET_SIZE 256u
@@ -136,50 +135,6 @@ static inline bool mp_packet_decode(MpPacket *packet, const uint8_t in[MP_PACKET
         packet->payload[i] = in[MP_PACKET_PAYLOAD_OFFSET + i];
     }
     return true;
-}
-
-typedef struct {
-    uint8_t bytes[MP_PACKET_SIZE];
-    size_t used;
-} MpUartReader;
-
-typedef enum {
-    MP_UART_PENDING,
-    MP_UART_VALID,
-    MP_UART_BAD_PACKET
-} MpUartReadResult;
-
-static inline MpUartReadResult mp_uart_feed(MpUartReader *reader, uint8_t byte,
-                                           MpPacket *packet)
-{
-    if ((reader->used == 0 && byte != MP_MAGIC0) ||
-        (reader->used == 1 && byte != MP_MAGIC1)) {
-        reader->used = byte == MP_MAGIC0 ? 1u : 0u;
-        if (reader->used) {
-            reader->bytes[0] = byte;
-        }
-        return MP_UART_PENDING;
-    }
-
-    reader->bytes[reader->used++] = byte;
-    if (reader->used < MP_PACKET_SIZE) {
-        return MP_UART_PENDING;
-    }
-    reader->used = 0;
-    if (mp_packet_decode(packet, reader->bytes)) {
-        return MP_UART_VALID;
-    }
-
-    // A dropped byte may place the next packet's magic inside this candidate.
-    for (size_t i = 1; i < MP_PACKET_SIZE; ++i) {
-        if (reader->bytes[i] == MP_MAGIC0 &&
-            (i + 1 == MP_PACKET_SIZE || reader->bytes[i + 1] == MP_MAGIC1)) {
-            reader->used = MP_PACKET_SIZE - i;
-            memmove(reader->bytes, reader->bytes + i, reader->used);
-            break;
-        }
-    }
-    return MP_UART_BAD_PACKET;
 }
 
 static inline bool mp_jpeg_markers_ok(const uint8_t *data, size_t size)

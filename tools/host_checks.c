@@ -28,34 +28,6 @@ static void check_packet(void)
     assert(mp_jpeg_markers_ok(test_jpeg, sizeof(test_jpeg)));
 }
 
-static void check_uart_framing(void)
-{
-    MpUartReader reader = {0};
-    MpPacket packet;
-    uint8_t wire[MP_PACKET_SIZE];
-    mp_packet_init(&packet, MP_CMD_HELLO, 42);
-    mp_packet_encode(wire, &packet);
-
-    assert(mp_uart_feed(&reader, 0xAA, &packet) == MP_UART_PENDING);
-    assert(mp_uart_feed(&reader, MP_MAGIC0, &packet) == MP_UART_PENDING);
-    for (size_t i = 0; i < sizeof(wire); ++i) {
-        assert(mp_uart_feed(&reader, wire[i], &packet) ==
-               (i + 1 == sizeof(wire) ? MP_UART_VALID : MP_UART_PENDING));
-    }
-    assert(packet.seq == 42 && packet.type == MP_CMD_HELLO);
-
-    // A packet missing its last byte is rejected and the next magic is retained.
-    for (size_t i = 0; i < sizeof(wire) - 1; ++i) {
-        assert(mp_uart_feed(&reader, wire[i], &packet) == MP_UART_PENDING);
-    }
-    assert(mp_uart_feed(&reader, wire[0], &packet) == MP_UART_BAD_PACKET);
-    for (size_t i = 1; i < sizeof(wire); ++i) {
-        assert(mp_uart_feed(&reader, wire[i], &packet) ==
-               (i + 1 == sizeof(wire) ? MP_UART_VALID : MP_UART_PENDING));
-    }
-    assert(packet.seq == 42 && reader.used == 0);
-}
-
 static void check_dvp(void)
 {
     static uint8_t out[MP_MAX_JPEG_BYTES];
@@ -84,8 +56,7 @@ static void check_dvp(void)
 int main(void)
 {
     check_packet();
-    check_uart_framing();
     check_dvp();
-    puts("PASS: UART packet CRC and resynchronization, DVP framing and JPEG bounds");
+    puts("PASS: SPI packet CRC, packet roundtrip, DVP framing and JPEG bounds");
     return 0;
 }
