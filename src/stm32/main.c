@@ -1,5 +1,5 @@
 #include "camera.h"
-#include "spi_link.h"
+#include "i2c_link.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -9,7 +9,6 @@
 #endif
 
 static UART_HandleTypeDef console;
-static uint8_t dummy_tx[MP_PACKET_SIZE];
 static uint8_t response_wire[MP_PACKET_SIZE];
 static uint8_t exchange_rx[MP_PACKET_SIZE];
 static const uint8_t *frame_data;
@@ -243,28 +242,29 @@ int main(void)
     HAL_Init();
     const uint32_t clock_error = clock_init();
     console_init();
-    spi_link_init();
-    log_line("SPI_CAMERA_BRIDGE_READY", clock_error, SystemCoreClock);
+    if (!i2c_link_init()) {
+        log_line("I2C_BRIDGE_INIT_FAILED", clock_error, SystemCoreClock);
+        return 1;
+    }
+    log_line("I2C_CAMERA_BRIDGE_READY", clock_error, MP_I2C_HZ);
 
     MpPacket request;
     MpPacket response;
-    mp_packet_init(&response, 0, 0);
-    mp_packet_encode(response_wire, &response);
-
+    const uint8_t *pending = NULL;
     for (;;) {
-        if (!spi_link_wait_exchange(dummy_tx, exchange_rx, 0)) {
+        const I2cLinkEvent event = i2c_link_wait(exchange_rx, pending,
+                                               pending ? MP_I2C_RESPONSE_HOLD_MS : 0);
+        if (event != I2C_LINK_REQUEST) {
+            pending = NULL;
             continue;
         }
         if (!mp_packet_decode(&request, exchange_rx)) {
-            log_line("SPI_BAD_PACKET", 0, 0);
+            log_line("I2C_BAD_PACKET", 0, 0);
             response_init(&response, &(MpPacket){.type = MP_CMD_STATUS, .seq = 0}, MP_ERR_BAD_PACKET);
         } else {
             handle_request(&request, &response);
         }
-
         mp_packet_encode(response_wire, &response);
-        if (!spi_link_wait_exchange(response_wire, exchange_rx, MP_SPI_TIMEOUT_MS)) {
-            log_line("SPI_RESPONSE_TIMEOUT", response.seq, 0);
-        }
+        pending = response_wire;
     }
 }

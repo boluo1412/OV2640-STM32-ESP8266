@@ -1,5 +1,5 @@
 #include <Arduino.h>
-#include <SPI.h>
+#include <Wire.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
 
@@ -7,10 +7,12 @@
 #include "bridge_protocol.h"
 #include "preview_page.h"
 
-static constexpr uint8_t PIN_CS = D8;
-static constexpr uint8_t PIN_READY = D0;
-static constexpr uint32_t SPI_HZ = 1000000u;
-static constexpr uint32_t SPI_WAIT_MS = 1200u;
+static constexpr uint8_t PIN_SDA = D7;
+static constexpr uint8_t PIN_SCL = D5;
+static constexpr uint32_t I2C_REPLY_MS = 250u;
+static constexpr uint32_t I2C_CAPTURE_REPLY_MS = 1500u;
+
+static_assert(I2C_BUFFER_LENGTH >= MP_PACKET_SIZE, "Wire must hold one complete bridge packet");
 static const char *const AP_NAME = "MindPaw-Camera";
 static const char *const AP_PASSWORD = "mindpawcam";
 
@@ -23,11 +25,11 @@ static uint32_t jpeg_length;
 static uint32_t frame_id;
 static uint32_t sequence;
 static uint32_t capture_ms;
-static uint32_t spi_hello_rtt_us;
-static uint32_t spi_capture_rtt_us;
-static uint32_t spi_frame_info_us;
-static uint32_t spi_frame_read_us;
-static uint32_t spi_release_us;
+static uint32_t i2c_hello_rtt_us;
+static uint32_t i2c_capture_rtt_us;
+static uint32_t i2c_frame_info_us;
+static uint32_t i2c_frame_read_us;
+static uint32_t i2c_release_us;
 static uint32_t jpeg_check_us;
 static uint32_t frame_acquire_us;
 static uint32_t stream_write_us;
@@ -49,36 +51,6 @@ static uint32_t next_sequence()
     return sequence;
 }
 
-static bool wait_ready()
-{
-    const uint32_t start = millis();
-    while (digitalRead(PIN_READY) == LOW) {
-        if (millis() - start >= SPI_WAIT_MS) {
-            return false;
-        }
-        yield();
-    }
-    return true;
-}
-
-static bool spi_transaction(uint8_t tx[MP_PACKET_SIZE], uint8_t rx[MP_PACKET_SIZE])
-{
-    if (!wait_ready()) {
-        return false;
-    }
-    SPI.beginTransaction(SPISettings(SPI_HZ, MSBFIRST, SPI_MODE0));
-    digitalWrite(PIN_CS, LOW);
-    const uint32_t start = micros();
-    while (digitalRead(PIN_READY) == HIGH && micros() - start < 2000u) {}
-    const bool acknowledged = digitalRead(PIN_READY) == LOW;
-    if (acknowledged) {
-        SPI.transferBytes(tx, rx, MP_PACKET_SIZE);
-    }
-    digitalWrite(PIN_CS, HIGH);
-    SPI.endTransaction();
-    return acknowledged;
-}
-
 static bool request_packet(uint8_t type, uint32_t request_frame, uint16_t offset,
                            uint16_t count, MpPacket *response)
 {
@@ -87,40 +59,55 @@ static bool request_packet(uint8_t type, uint32_t request_frame, uint16_t offset
     request.frame_id = request_frame;
     request.offset = offset;
     request.count = count;
-    uint8_t tx[MP_PACKET_SIZE];
-    uint8_t rx[MP_PACKET_SIZE];
-    mp_packet_encode(tx, &request);
-    memset(rx, 0, sizeof(rx));
+    uint8_t wire[MP_PACKET_SIZE];
+    mp_packet_encode(wire, &request);
 
-    if (!spi_transaction(tx, rx)) {
-        fault_code = "SPI_TIMEOUT";
-        fault_reason = "READY 或 SPI 事务超时";
+    Wire.beginTransmission((uint8_t)MP_I2C_ADDRESS);
+    const size_t queued = Wire.write(wire, sizeof(wire));
+    const uint8_t tx_error = Wire.endTransmission();
+    if (queued != sizeof(wire) || tx_error) {
+        fault_code = "I2C_REQUEST_FAILED";
+        fault_reason = "写入 STM32 失败，检查地址、SDA/SCL 和上拉";
+        fault_detail = tx_error;
+        fault_aux = type;
         ++errors;
         return false;
     }
 
-    /* The first transaction is the request. STM32 processes it and raises READY again. */
-    memset(tx, 0, sizeof(tx));
-    memset(rx, 0, sizeof(rx));
-    if (!spi_transaction(tx, rx)) {
-        fault_code = "SPI_RESPONSE_TIMEOUT";
-        fault_reason = "等待 STM32 准备响应超时";
-        ++errors;
-        return false;
+    const uint32_t start = millis();
+    const uint32_t timeout = type == MP_CMD_CAPTURE_JPEG ? I2C_CAPTURE_REPLY_MS : I2C_REPLY_MS;
+    size_t received = 0;
+    do {
+        // The slave NACKs its address while preparing the response.
+        received = Wire.requestFrom((uint8_t)MP_I2C_ADDRESS, sizeof(wire), true);
+        if (received == sizeof(wire)) {
+            break;
+        }
+        delay(2);
+    } while (millis() - start < timeout);
+
+    for (size_t i = 0; i < received; ++i) {
+        wire[i] = (uint8_t)Wire.read();
     }
-    if (!mp_packet_decode(response, rx)) {
-        fault_code = "SPI_BAD_RESPONSE";
-        fault_reason = "响应包 CRC、魔数或版本错误";
-        ++errors;
-        return false;
+
+    if (received != sizeof(wire)) {
+        fault_code = "I2C_RESPONSE_TIMEOUT";
+        fault_reason = "未收到完整 I²C 应答";
+        fault_detail = received;
+    } else if (!mp_packet_decode(response, wire)) {
+        fault_code = "I2C_BAD_RESPONSE";
+        fault_reason = "I²C 响应包格式或 CRC 校验失败";
+        fault_detail = received;
+    } else if (response->seq != request.seq || response->type != (uint8_t)(type | 0x80u)) {
+        fault_code = "I2C_SEQUENCE_ERROR";
+        fault_reason = "I²C 应答序号或命令类型不匹配";
+        fault_detail = response->seq;
+    } else {
+        return true;
     }
-    if (response->seq != sequence || response->type != (uint8_t)(type | 0x80u)) {
-        fault_code = "SPI_SEQUENCE_ERROR";
-        fault_reason = "响应序号或命令类型不匹配";
-        ++errors;
-        return false;
-    }
-    return true;
+    fault_aux = type;
+    ++errors;
+    return false;
 }
 
 static void camera_fault(const MpPacket &response)
@@ -253,11 +240,11 @@ static bool capture_frame(uint32_t *retry_ms = nullptr)
     frame_id = new_frame_id;
     capture_ms = sampled_capture_ms;
     pclk_hz = sampled_pclk_hz;
-    spi_hello_rtt_us = capture_started - acquire_started;
-    spi_capture_rtt_us = capture_done - capture_started;
-    spi_frame_info_us = read_started - info_started;
-    spi_frame_read_us = release_started - read_started;
-    spi_release_us = check_started - release_started;
+    i2c_hello_rtt_us = capture_started - acquire_started;
+    i2c_capture_rtt_us = capture_done - capture_started;
+    i2c_frame_info_us = read_started - info_started;
+    i2c_frame_read_us = release_started - read_started;
+    i2c_release_us = check_started - release_started;
     jpeg_check_us = frame_checked - check_started;
     frame_acquire_us = frame_checked - acquire_started;
     stream_write_us = 0;
@@ -274,17 +261,17 @@ static void send_status()
                                   ? stream_frame_interval_us : 0;
     snprintf(json, sizeof(json),
              "{\"streaming\":%s,\"ok\":%s,\"code\":\"%s\",\"reason\":\"%s\",\"frame_id\":%lu,\"frame_bytes\":%lu,\"capture_ms\":%lu,\"pclk_hz\":%lu,\"errors\":%lu,\"detail\":%lu,\"aux\":%lu,"
-             "\"spi_hello_rtt_us\":%lu,\"spi_capture_rtt_us\":%lu,\"spi_frame_info_us\":%lu,"
-             "\"spi_frame_read_us\":%lu,\"spi_release_us\":%lu,\"jpeg_check_us\":%lu,"
+             "\"i2c_hello_rtt_us\":%lu,\"i2c_capture_rtt_us\":%lu,\"i2c_frame_info_us\":%lu,"
+             "\"i2c_frame_read_us\":%lu,\"i2c_release_us\":%lu,\"jpeg_check_us\":%lu,"
              "\"frame_acquire_us\":%lu,\"stream_write_us\":%lu,\"stream_frame_interval_us\":%lu}",
              streaming ? "true" : "false",
              jpeg_length && fault_code == "OK" ? "true" : "false", fault_code.c_str(), fault_reason.c_str(),
              (unsigned long)frame_id, (unsigned long)jpeg_length,
              (unsigned long)capture_ms, (unsigned long)pclk_hz, (unsigned long)errors,
              (unsigned long)fault_detail, (unsigned long)fault_aux,
-             (unsigned long)spi_hello_rtt_us, (unsigned long)spi_capture_rtt_us,
-             (unsigned long)spi_frame_info_us, (unsigned long)spi_frame_read_us,
-             (unsigned long)spi_release_us, (unsigned long)jpeg_check_us,
+             (unsigned long)i2c_hello_rtt_us, (unsigned long)i2c_capture_rtt_us,
+             (unsigned long)i2c_frame_info_us, (unsigned long)i2c_frame_read_us,
+             (unsigned long)i2c_release_us, (unsigned long)jpeg_check_us,
              (unsigned long)frame_acquire_us, (unsigned long)stream_write_us,
              (unsigned long)interval);
     server.sendHeader("Cache-Control", "no-store");
@@ -403,11 +390,9 @@ static void capture_request()
 void setup()
 {
     Serial.begin(115200);
-    pinMode(PIN_CS, OUTPUT);
-    digitalWrite(PIN_CS, HIGH);
-    pinMode(PIN_READY, INPUT);
-    SPI.begin();
-    SPI.setHwCs(false);
+    Wire.begin(PIN_SDA, PIN_SCL);
+    Wire.setClock(MP_I2C_HZ);
+    Wire.setClockStretchLimit(2000);
 
     WiFi.mode(WIFI_AP);
     WiFi.softAP(AP_NAME, AP_PASSWORD);
@@ -418,7 +403,7 @@ void setup()
     server.on("/jpg", HTTP_GET, send_jpeg);
     server.on("/status", HTTP_GET, send_status);
     server.begin();
-    Serial.println("[ESP] SPI camera bridge ready at 192.168.4.1");
+    Serial.println("[ESP] I2C camera bridge ready at 192.168.4.1");
 }
 
 void loop()

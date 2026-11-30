@@ -57,6 +57,6 @@ int main(void)
 {
     check_packet();
     check_dvp();
-    puts("PASS: SPI packet CRC, packet roundtrip, DVP framing and JPEG bounds");
+    puts("PASS: bridge packet CRC, packet roundtrip, DVP framing and JPEG bounds");
     return 0;
 }
