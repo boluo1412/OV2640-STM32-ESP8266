@@ -30,7 +30,15 @@ dt { color: #adb9ca; } dd { margin: 0; text-align: right; }
 <dl>
 <dt>帧编号</dt><dd id="id">—</dd>
 <dt>JPEG 大小</dt><dd id="size">—</dd>
-<dt>STM32 采集耗时</dt><dd id="capture-ms">—</dd>
+<dt>SPI 探测往返</dt><dd id="spi-hello">—</dd>
+<dt>采集命令往返</dt><dd id="spi-capture">—</dd>
+<dt>其中 STM32 采集</dt><dd id="capture-ms">—</dd>
+<dt>读取帧信息</dt><dd id="spi-info">—</dd>
+<dt>SPI 图像分块接收</dt><dd id="spi-frame">—</dd>
+<dt>释放帧请求</dt><dd id="spi-release">—</dd>
+<dt>JPEG 起止标记校验</dt><dd id="jpeg-check">—</dd>
+<dt>ESP8266 取帧总耗时</dt><dd id="frame-acquire">—</dd>
+<dt>视频帧写入 TCP</dt><dd id="stream-write">—</dd>
 <dt>PCLK</dt><dd id="pclk">—</dd>
 <dt>错误次数</dt><dd id="errors">—</dd>
 </dl>
@@ -44,11 +52,21 @@ let playing = true;
 let reconnectTimer;
 let connectedAt;
 function state(text, error = false) { $('state').textContent = text; $('state').classList.toggle('error', error); }
+const formatUs = us => Number.isFinite(us) ? (us / 1000).toFixed(2) + ' ms' : '—';
 async function updateStatus() {
   const info = await fetch('/status', {cache:'no-store'}).then(r => r.json());
   $('id').textContent = info.frame_id || '—';
   $('size').textContent = info.frame_bytes ? info.frame_bytes + ' B' : '—';
-  $('capture-ms').textContent = info.capture_ms ? info.capture_ms + ' ms' : '—';
+  const hasFrame = Boolean(info.frame_id);
+  $('spi-hello').textContent = formatUs(hasFrame ? info.spi_hello_rtt_us : null);
+  $('spi-capture').textContent = formatUs(hasFrame ? info.spi_capture_rtt_us : null);
+  $('capture-ms').textContent = hasFrame ? info.capture_ms + ' ms' : '—';
+  $('spi-info').textContent = formatUs(hasFrame ? info.spi_frame_info_us : null);
+  $('spi-frame').textContent = formatUs(hasFrame ? info.spi_frame_read_us : null);
+  $('spi-release').textContent = formatUs(hasFrame ? info.spi_release_us : null);
+  $('jpeg-check').textContent = formatUs(hasFrame ? info.jpeg_check_us : null);
+  $('frame-acquire').textContent = formatUs(hasFrame ? info.frame_acquire_us : null);
+  $('stream-write').textContent = formatUs(info.stream_write_us || null);
   $('pclk').textContent = info.pclk_hz ? (info.pclk_hz / 1e6).toFixed(2) + ' MHz' : '—';
   $('errors').textContent = info.errors;
   if (playing) {

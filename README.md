@@ -52,7 +52,15 @@ SPI 使用 Mode 0、MSB first、1 MHz。D8/GPIO15 保留启动下拉，ESP8266 �
 3. 手机连接 Wi-Fi `MindPaw-Camera`，密码 `mindpawcam`。
 4. 打开 `http://192.168.4.1/`。
 5. 网页打开后自动预览。ESP8266 逐帧向 STM32 请求 JPEG，经 SPI 分块读齐，再通过 `GET /stream` 的 MJPEG 长连接发给浏览器。页面可暂停或继续预览。
-6. `http://192.168.4.1/status` 提供视频连接状态、帧编号、帧长度、采集耗时和错误次数。
+6. `http://192.168.4.1/status` 提供视频连接状态和逐帧计时。主页以毫秒显示，JSON 中后缀为 `_us` 的字段使用微秒。
+
+   - `spi_hello_rtt_us` 从 ESP8266 发起 HELLO 到收到并校验回复，包含 READY 等待。
+   - `spi_capture_rtt_us` 统计采集命令往返，包含 STM32 等待并采集一帧的 `capture_ms`。首次采集命令还可能包括初始化。
+   - `spi_frame_info_us` 统计帧信息的请求和校验。
+   - `spi_frame_read_us` 统计全部 JPEG 分块请求、接收和组装。
+   - `spi_release_us` 统计帧释放请求往返。`jpeg_check_us` 统计 ESP8266 检查 JPEG 起止标记的耗时。
+   - `frame_acquire_us` 从 HELLO 到整帧通过校验，已包含上述阶段。
+   - `stream_write_us` 是 ESP8266 把该帧写入 TCP 连接的耗时。零表示该帧没有成功写入视频流。手机接收和显示耗时需另测。
 
 ## 构建与烧录
 

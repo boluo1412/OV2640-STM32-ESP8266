@@ -23,6 +23,14 @@ static uint32_t jpeg_length;
 static uint32_t frame_id;
 static uint32_t sequence;
 static uint32_t capture_ms;
+static uint32_t spi_hello_rtt_us;
+static uint32_t spi_capture_rtt_us;
+static uint32_t spi_frame_info_us;
+static uint32_t spi_frame_read_us;
+static uint32_t spi_release_us;
+static uint32_t jpeg_check_us;
+static uint32_t frame_acquire_us;
+static uint32_t stream_write_us;
 static uint32_t pclk_hz;
 static uint32_t errors;
 static uint32_t fault_detail;
@@ -166,10 +174,12 @@ static void camera_fault(const MpPacket &response)
 static bool capture_frame()
 {
     fault_detail = fault_aux = 0;
+    const uint32_t acquire_started = micros();
     MpPacket response;
     if (!request_packet(MP_CMD_HELLO, 0, 0, 0, &response) || response.status != MP_OK) {
         return false;
     }
+    const uint32_t capture_started = micros();
     if (!request_packet(MP_CMD_CAPTURE_JPEG, 0, 0, 0, &response)) {
         return false;
     }
@@ -177,9 +187,11 @@ static bool capture_frame()
         camera_fault(response);
         return false;
     }
-    capture_ms = response.count >= 4 ? mp_get_u16(response.payload) : 0;
-    pclk_hz = response.count >= 8 ? mp_get_u32(response.payload + 4) : 0;
+    const uint32_t capture_done = micros();
+    const uint32_t sampled_capture_ms = response.count >= 4 ? mp_get_u16(response.payload) : 0;
+    const uint32_t sampled_pclk_hz = response.count >= 8 ? mp_get_u32(response.payload + 4) : 0;
 
+    const uint32_t info_started = micros();
     if (!request_packet(MP_CMD_FRAME_INFO, 0, 0, 0, &response) ||
         response.status != MP_OK || response.count < 9) {
         fault_code = "FRAME_INFO_ERROR";
@@ -198,6 +210,7 @@ static bool capture_frame()
 
     jpeg_length = 0;
     uint32_t received = 0;
+    const uint32_t read_started = micros();
     while (received < length) {
         const uint16_t count = (uint16_t)min<uint32_t>(MP_MAX_READ_BYTES, length - received);
         if (!request_packet(MP_CMD_READ_FRAME, new_frame_id, (uint16_t)received,
@@ -214,15 +227,28 @@ static bool capture_frame()
         yield();
     }
 
+    const uint32_t release_started = micros();
     request_packet(MP_CMD_RELEASE_FRAME, new_frame_id, 0, 0, &response);
+    const uint32_t check_started = micros();
     if (!mp_jpeg_markers_ok(jpeg, received)) {
         fault_code = "BAD_JPEG";
         fault_reason = "JPEG 起止标志无效";
         ++errors;
         return false;
     }
+    const uint32_t frame_checked = micros();
     jpeg_length = received;
     frame_id = new_frame_id;
+    capture_ms = sampled_capture_ms;
+    pclk_hz = sampled_pclk_hz;
+    spi_hello_rtt_us = capture_started - acquire_started;
+    spi_capture_rtt_us = capture_done - capture_started;
+    spi_frame_info_us = read_started - info_started;
+    spi_frame_read_us = release_started - read_started;
+    spi_release_us = check_started - release_started;
+    jpeg_check_us = frame_checked - check_started;
+    frame_acquire_us = frame_checked - acquire_started;
+    stream_write_us = 0;
     fault_code = "OK";
     fault_reason = "已接收完整 JPEG";
     return true;
@@ -230,14 +256,21 @@ static bool capture_frame()
 
 static void send_status()
 {
-    char json[512];
+    char json[640];
     snprintf(json, sizeof(json),
-             "{\"streaming\":%s,\"ok\":%s,\"code\":\"%s\",\"reason\":\"%s\",\"frame_id\":%lu,\"frame_bytes\":%lu,\"capture_ms\":%lu,\"pclk_hz\":%lu,\"errors\":%lu,\"detail\":%lu,\"aux\":%lu}",
+             "{\"streaming\":%s,\"ok\":%s,\"code\":\"%s\",\"reason\":\"%s\",\"frame_id\":%lu,\"frame_bytes\":%lu,\"capture_ms\":%lu,\"pclk_hz\":%lu,\"errors\":%lu,\"detail\":%lu,\"aux\":%lu,"
+             "\"spi_hello_rtt_us\":%lu,\"spi_capture_rtt_us\":%lu,\"spi_frame_info_us\":%lu,"
+             "\"spi_frame_read_us\":%lu,\"spi_release_us\":%lu,\"jpeg_check_us\":%lu,"
+             "\"frame_acquire_us\":%lu,\"stream_write_us\":%lu}",
              stream_client.connected() ? "true" : "false",
              jpeg_length && fault_code == "OK" ? "true" : "false", fault_code.c_str(), fault_reason.c_str(),
              (unsigned long)frame_id, (unsigned long)jpeg_length,
              (unsigned long)capture_ms, (unsigned long)pclk_hz, (unsigned long)errors,
-             (unsigned long)fault_detail, (unsigned long)fault_aux);
+             (unsigned long)fault_detail, (unsigned long)fault_aux,
+             (unsigned long)spi_hello_rtt_us, (unsigned long)spi_capture_rtt_us,
+             (unsigned long)spi_frame_info_us, (unsigned long)spi_frame_read_us,
+             (unsigned long)spi_release_us, (unsigned long)jpeg_check_us,
+             (unsigned long)frame_acquire_us, (unsigned long)stream_write_us);
     server.sendHeader("Cache-Control", "no-store");
     server.send(200, "application/json; charset=utf-8", json);
 }
@@ -316,6 +349,7 @@ static void service_stream()
     if (!stream_client.connected()) {
         return;
     }
+    const uint32_t write_started = micros();
     if (length < 0 || static_cast<size_t>(length) >= sizeof(header) ||
         stream_client.write(reinterpret_cast<const uint8_t *>(header), length) !=
             static_cast<size_t>(length) ||
@@ -323,7 +357,9 @@ static void service_stream()
         stream_client.write(reinterpret_cast<const uint8_t *>("\r\n"), 2) != 2) {
         ++errors;
         stream_client.abort();
+        return;
     }
+    stream_write_us = micros() - write_started;
 }
 
 static void capture_request()
